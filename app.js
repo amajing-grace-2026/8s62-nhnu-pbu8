@@ -199,27 +199,49 @@ async function gSynth(text, voice, lang, rate, st, signal) {
 }
 
 /* ---------- Gemini TTS ---------- */
+/* Gemini 2.x–3.7: gaya bicara ditulis di dalam teks.
+ * Gemini 3.8+: seluruh teks dibacakan apa adanya, jadi gaya WAJIB lewat speech_metadata. */
+const gemOld = m => /^gemini-(2|3\.[0-7]|3)[.-]/.test(m) && !/^gemini-3\.([89]|\d{2})/.test(m);
+const gemPace = rate => rate < 0.85 ? ', speaking slowly' : rate < 0.97 ? ', at a relaxed pace' : rate > 1.25 ? ', speaking fast' : rate > 1.05 ? ', at a brisk pace' : '';
+function gemBody(text, voice, p, lang, rate, plain) {
+  const old = gemOld(S.gemModel), part = { text: old ? gemPrompt(text, p, lang, rate) : text };
+  if (!old && !plain) part.speech_metadata = { style: `like ${GEMINI_STYLE[p.id][1]}${gemPace(rate)}` };
+  const voiceConfig = old || plain ? { prebuiltVoiceConfig: { voiceName: voice } } : { voice };
+  return { contents: [{ role: 'user', parts: [part] }], generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig } } };
+}
+/* Audio Gemini → PCM 16-bit. Model baru mengirim WAV (ada header), model lama PCM mentah. */
+function gemPcm(bytes, mime) {
+  let sampleRate = +(/rate=(\d+)/.exec(mime || '') || [0, 24000])[1], start = 0, end = bytes.length;
+  const tag = o => String.fromCharCode(...bytes.subarray(o, o + 4));
+  if (bytes.length > 44 && tag(0) === 'RIFF' && tag(8) === 'WAVE') {
+    const d = new DataView(bytes.buffer, bytes.byteOffset);
+    for (let o = 12; o + 8 <= bytes.length;) {
+      const n = d.getUint32(o + 4, true);
+      if (tag(o) === 'fmt ') sampleRate = d.getUint32(o + 12, true);
+      if (tag(o) === 'data') { start = o + 8; end = Math.min(bytes.length, start + n); break; }
+      o += 8 + n + (n & 1);
+    }
+  }
+  return { pcm: new Int16Array(bytes.slice(start, end - ((end - start) & 1)).buffer), sampleRate };
+}
 function gemPrompt(text, p, lang, rate) {
   let lname = lang; try { lname = new Intl.DisplayNames(['en'], { type: 'language' }).of(lang); } catch (e) {}
-  const pace = rate < 0.85 ? ', speaking slowly' : rate < 0.97 ? ', at a relaxed pace' : rate > 1.25 ? ', speaking fast' : rate > 1.05 ? ', at a brisk pace' : '';
+  const pace = gemPace(rate);
   return `Read the following ${lname} text aloud as ${GEMINI_STYLE[p.id][1]}${pace}. Read only the text, exactly as written:\n\n${text}`;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function gemSynth(text, voice, p, lang, rate, signal, onWait) {
-  const body = {
-    contents: [{ parts: [{ text: gemPrompt(text, p, lang, rate) }] }],
-    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } }
-  };
+  let plain = false;
   for (let attempt = 1; ; attempt++) {
     try {
-      const j = await gFetch(`${GEM_API}models/${S.gemModel}:generateContent`, { method: 'POST', body: JSON.stringify(body), signal });
+      const j = await gFetch(`${GEM_API}models/${S.gemModel}:generateContent`, { method: 'POST', body: JSON.stringify(gemBody(text, voice, p, lang, rate, plain)), signal });
       const part = (j.candidates?.[0]?.content?.parts || []).find(x => x.inlineData?.data);
       if (!part) { const e = new Error('Gemini tidak mengembalikan audio.'); e.status = 500; throw e; }
-      const rate0 = +(/rate=(\d+)/.exec(part.inlineData.mimeType || '') || [0, 24000])[1];
-      const bytes = b64ToBytes(part.inlineData.data);
-      return { pcm: new Int16Array(bytes.buffer, 0, bytes.length >> 1), sampleRate: rate0 };
+      return gemPcm(b64ToBytes(part.inlineData.data), part.inlineData.mimeType);
     } catch (e) {
+      // format gaya ditolak model → ulangi tanpa gaya; naskah tetap dibaca apa adanya
+      if (e.status === 400 && !plain && !gemOld(S.gemModel) && !/api key/i.test(e.message)) { plain = true; attempt--; continue; }
       const retryable = e.status === 429 || e.status >= 500;
       if (!retryable || attempt >= 4 || e.name === 'AbortError') throw e;
       const wait = Math.min(65000, e.retryMs || 4000 * attempt);
